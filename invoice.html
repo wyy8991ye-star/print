@@ -55,7 +55,7 @@ const cfg = () => ({ url: LS('inv.url').replace(/\/+$/, ''), tok: LS('inv.tok'),
 
 $('#sUrl').value = LS('inv.url'); $('#sTok').value = LS('inv.tok'); $('#sIp').value = LS('inv.ip') || '192.168.1.177';
 $('#sSave').onclick = () => { SET('inv.url', $('#sUrl').value.trim()); SET('inv.tok', $('#sTok').value.trim()); SET('inv.ip', $('#sIp').value.trim()); status('設定已儲存', 'ok'); setTimeout(start, 300) };
-$('#sTest').onclick = () => printXml('<alignment position="center"/><text width="2" height="2">印表機連線正常\n</text><feed unit="24"/><cutpaper feed="true" type="partial"/>', '測試頁已送出');
+$('#sTest').onclick = () => printXml('<alignment position="center"/><text width="2" height="2" codepage="utf8" international="usa">印表機連線正常\x0a</text><feed unit="24"/><cutpaper feed="true" type="partial"/>', '測試頁已送出');
 
 function status(t, cls) { const e = $('#status'); e.textContent = t; e.className = 'st ' + (cls || '') }
 function actions(list) { $('#actions').innerHTML = ''; list.forEach(([label, cls, fn]) => { const b = document.createElement('button'); b.textContent = label; if (cls) b.className = cls; b.onclick = fn; $('#actions').appendChild(b) }) }
@@ -93,6 +93,32 @@ function printXml(xml, okMsg) {
 }
 const b64xml = b => decodeURIComponent(escape(atob(b)));
 
+/* 在光貿「銷貨明細單」最後面加上我們的收據資訊（原價、省下、刮刮卡、退換貨說明…） */
+const xe = s => String(s ?? '').replace(/\\/g, '\\\\').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const nt = n => 'NT$' + Math.round(+n || 0).toLocaleString('en-US');
+function tx(t, o) { o = o || {}; return `<text emphasis="${o.b ? 'true' : 'false'}" invert="false" linespace="${o.ls || 30}" font="font_a" underline="false" characterspace="0" width="${o.w || 1}" height="${o.h || 1}" codepage="utf8" international="usa">${xe(t)}\\x0a</text>` }
+const LINE = '--------------------------------';
+function extraXml(rc) {
+  if (!rc) return '';
+  let x = '<feed unit="16"/><alignment position="left"/>' + tx(LINE);
+  if (rc.no) x += tx('收據單號 ' + rc.no);
+  if (rc.pay) x += tx('付款方式 ' + rc.pay);
+  (rc.orig || []).forEach(o => { x += tx(o.n); x += tx('  原價 ' + nt(o.o) + '  展場價 ' + nt(o.p) + (o.q > 1 ? ' ×' + o.q : '')) });
+  if (rc.saved > 0) x += tx('比原價省下 ' + nt(rc.saved), { b: 1 });
+  if (rc.cp && rc.cp.length) x += tx('使用刮刮卡折價券 ' + rc.cp.map(v => '$' + v).join('、'));
+  if (rc.sc) { x += '<feed unit="8"/><alignment position="center"/>' + tx('贈送刮刮卡 ' + rc.sc + ' 張', { b: 1, w: 2, h: 2, ls: 48 }) + '<alignment position="left"/>' }
+  if (rc.pre) { x += tx(LINE) + tx('預購取貨', { b: 1 }); rc.pre.split('\n').forEach(l => { if (l.trim()) x += tx(l) }) }
+  if (rc.pol && rc.pol.length) { x += tx(LINE) + tx('退換貨說明', { b: 1 }); rc.pol.forEach((l, i) => x += tx((i + 1) + '. ' + l)) }
+  x += tx(LINE);
+  if (rc.ft) x += '<alignment position="center"/>' + tx(rc.ft);
+  return x + '<feed unit="16"/>';
+}
+function withExtra(xml, rc) {
+  const add = extraXml(rc); if (!add) return xml;
+  const i = xml.lastIndexOf('<cutpaper');
+  return i < 0 ? xml + add + '<cutpaper feed="true" type="partial"/>' : xml.slice(0, i) + add + xml.slice(i);
+}
+
 function doneKey(id) { return 'inv.done.' + id }
 
 function showSummary(d) {
@@ -110,7 +136,7 @@ async function issue(d) {
   if (prev) {
     $('#invNo').textContent = prev;
     status('這筆已經開過發票了', 'ok');
-    actions([['補印發票', '', () => reprint({ orderId: d.orderId })]]);
+    actions([['補印發票', '', () => reprint({ orderId: d.orderId }, d.rc)]]);
     return;
   }
   status('開立中…');
@@ -122,17 +148,17 @@ async function issue(d) {
   $('#invNo').textContent = r.invoiceNumber;
   if (!r.print) { status(r.existing ? '這筆之前已開過發票' : '發票已開立（存入載具／捐贈，不需列印）', 'ok'); actions([]); return }
   status('發票已開立，列印中…', 'ok');
-  const ok = await printXml(b64xml(r.print), '發票已開立並列印 ✓');
-  actions(ok ? [] : [['重新列印', 'pri', () => reprint({ orderId: d.orderId })]]);
+  const ok = await printXml(withExtra(b64xml(r.print), d.rc), '發票已開立並列印 ✓');
+  actions(ok ? [] : [['重新列印', 'pri', () => reprint({ orderId: d.orderId }, d.rc)]]);
 }
 
-async function reprint(ref) {
+async function reprint(ref, rc) {
   status('補印中…'); actions([]);
   let r;
   try { r = await api('/reprint', ref) } catch (e) { status(e.message, 'bad'); return }
   if (!r.ok || !r.print) { status('補印失敗：' + (r.msg || '沒有列印資料（存載具或 0 元發票不能列印）'), 'bad'); return }
-  const ok = await printXml(b64xml(r.print), '已補印 ✓');
-  actions(ok ? [] : [['再試一次', 'pri', () => reprint(ref)]]);
+  const ok = await printXml(withExtra(b64xml(r.print), rc), '已補印 ✓');
+  actions(ok ? [] : [['再試一次', 'pri', () => reprint(ref, rc)]]);
 }
 
 function voidInv(d) {
@@ -153,7 +179,7 @@ function start() {
   if (!cfg().url || !cfg().tok) { status('第一次使用：請先在下方填好設定', 'bad'); $('#setBox').open = true; return }
   if (!job || !job.d) { $('#title').textContent = '電子發票'; status('請從 POS 開啟這個頁面'); $('#hint').textContent = ''; return }
   if (job.a === 'issue') issue(job.d);
-  else if (job.a === 'reprint') { $('#title').textContent = '補印電子發票'; reprint({ orderId: job.d.orderId }) }
+  else if (job.a === 'reprint') { $('#title').textContent = '補印電子發票'; reprint({ orderId: job.d.orderId }, job.d.rc) }
   else if (job.a === 'void') voidInv(job.d);
 }
 window.addEventListener('hashchange', () => location.reload());
