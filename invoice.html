@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>異響空間 電子發票</title>
+<script src="https://invoice-static.amego.tw/www/js/webPRNT/StarWebPrintTrader.js"></script>
+<style>
+:root{--bg:#f3f6fa;--card:#fff;--ink:#1b2533;--muted:#647387;--line:#dbe3ed;--accent:#2563eb;--ok:#16a34a;--bad:#dc2626}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 "PingFang TC","Noto Sans TC",system-ui,sans-serif;padding:20px}
+main{max-width:560px;margin:0 auto;display:grid;gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;display:grid;gap:12px}
+h1{font-size:20px;margin:0}
+.big{font-size:40px;font-weight:700;letter-spacing:.04em;text-align:center;font-variant-numeric:tabular-nums}
+.st{font-size:20px;font-weight:700;text-align:center}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.muted{color:var(--muted);font-size:14px}
+button{font:inherit;min-height:52px;border-radius:10px;border:1px solid var(--line);background:#fff;padding:10px 16px;font-weight:600}
+button.pri{background:var(--accent);color:#fff;border-color:var(--accent)}
+button.danger{background:var(--bad);color:#fff;border-color:var(--bad)}
+label{display:grid;gap:4px;font-size:14px;color:var(--muted)}
+input{font:inherit;padding:12px;border:1px solid var(--line);border-radius:8px;width:100%}
+table{width:100%;border-collapse:collapse;font-size:15px}td{padding:4px 0;border-bottom:1px solid var(--line)}td.r{text-align:right}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1 1 140px}
+</style>
+</head>
+<body>
+<main>
+  <div class="card" id="job">
+    <h1 id="title">電子發票</h1>
+    <div id="summary"></div>
+    <div class="st" id="status">準備中…</div>
+    <div class="big" id="invNo"></div>
+    <div class="row" id="actions"></div>
+    <p class="muted" id="hint">完成後請切回 POS 繼續結帳。</p>
+  </div>
+
+  <details class="card" id="setBox">
+    <summary><b>這台 iPad 的發票設定</b></summary>
+    <label>中繼站網址<input id="sUrl" placeholder="https://xxxx.workers.dev" autocomplete="off"></label>
+    <label>發票密碼（POS_TOKEN）<input id="sTok" type="password" autocomplete="off"></label>
+    <label>印表機 IP<input id="sIp" placeholder="192.168.1.177" autocomplete="off"></label>
+    <div class="row"><button class="pri" id="sSave">儲存</button><button id="sTest">測試印表機連線</button></div>
+    <p class="muted">只存在這台 iPad 的瀏覽器裡，不會出現在網址或程式中。</p>
+  </details>
+</main>
+<script>
+{
+const $ = s => document.querySelector(s);
+const LS = k => { try { return localStorage.getItem(k) || '' } catch (e) { return '' } };
+const SET = (k, v) => { try { localStorage.setItem(k, v) } catch (e) {} };
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = n => 'NT$' + Math.round(n || 0).toLocaleString('zh-TW');
+const cfg = () => ({ url: LS('inv.url').replace(/\/+$/, ''), tok: LS('inv.tok'), ip: LS('inv.ip') || '192.168.1.177' });
+
+$('#sUrl').value = LS('inv.url'); $('#sTok').value = LS('inv.tok'); $('#sIp').value = LS('inv.ip') || '192.168.1.177';
+$('#sSave').onclick = () => { SET('inv.url', $('#sUrl').value.trim()); SET('inv.tok', $('#sTok').value.trim()); SET('inv.ip', $('#sIp').value.trim()); status('設定已儲存', 'ok'); setTimeout(start, 300) };
+$('#sTest').onclick = () => printXml('<alignment position="center"/><text width="2" height="2">印表機連線正常\n</text><feed unit="24"/><cutpaper feed="true" type="partial"/>', '測試頁已送出');
+
+function status(t, cls) { const e = $('#status'); e.textContent = t; e.className = 'st ' + (cls || '') }
+function actions(list) { $('#actions').innerHTML = ''; list.forEach(([label, cls, fn]) => { const b = document.createElement('button'); b.textContent = label; if (cls) b.className = cls; b.onclick = fn; $('#actions').appendChild(b) }) }
+
+let job = null;
+try {
+  const h = new URLSearchParams(location.hash.slice(1));
+  const d = h.get('d');
+  job = { a: h.get('a') || 'issue', d: d ? JSON.parse(decodeURIComponent(escape(atob(d)))) : null };
+} catch (e) { job = null }
+
+async function api(path, body) {
+  const c = cfg();
+  if (!c.url || !c.tok) throw new Error('請先在下方填好中繼站網址和發票密碼');
+  const r = await fetch(c.url + path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-POS-Token': c.tok }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({ ok: false, msg: '中繼站回應異常（' + r.status + '）' }));
+  return j;
+}
+
+function printXml(xml, okMsg) {
+  return new Promise(resolve => {
+    if (!window.StarWebPrintTrader) { status('列印元件載入失敗，請確認網路', 'bad'); return resolve(false) }
+    const t = new StarWebPrintTrader({ url: 'https://' + cfg().ip + '/StarWebPRNT/SendMessage', papertype: '', timeout: 30000, holdprint_timeout: 10000 });
+    t.onReceive = r => {
+      if (r.traderSuccess === 'true') { status(okMsg || '已列印', 'ok'); resolve(true) }
+      else {
+        let why = '印表機回報錯誤';
+        try { if (t.isPaperEnd({ traderStatus: r.traderStatus })) why = '印表機沒紙了'; else if (t.isCoverOpen({ traderStatus: r.traderStatus })) why = '印表機上蓋沒蓋好'; else if (t.isOffLine({ traderStatus: r.traderStatus })) why = '印表機離線'; } catch (e) {}
+        status(why, 'bad'); resolve(false)
+      }
+    };
+    t.onError = r => { status('連不到印表機（' + cfg().ip + '）：確認 iPad 和印表機在同一個網路、憑證已信任', 'bad'); resolve(false) };
+    t.sendMessage({ request: xml });
+  });
+}
+const b64xml = b => decodeURIComponent(escape(atob(b)));
+
+function doneKey(id) { return 'inv.done.' + id }
+
+function showSummary(d) {
+  const mode = d.buyerId ? '打統編 ' + d.buyerId + (d.buyerName ? '（' + d.buyerName + '）' : '') : d.carrier ? '手機載具 ' + d.carrier : d.npoban ? '捐贈 ' + d.npoban : '一般（列印紙本）';
+  const total = (d.items || []).reduce((a, i) => a + i.qty * i.price, 0);
+  $('#summary').innerHTML = `<table>${(d.items || []).map(i => `<tr><td>${esc(i.name)} ×${esc(i.qty)}</td><td class="r">${money(i.qty * i.price)}</td></tr>`).join('')}
+    <tr><td><b>發票金額</b></td><td class="r"><b>${money(total)}</b></td></tr></table>
+    <div class="muted">訂單 ${esc(d.orderId)}・${esc(mode)}</div>`;
+}
+
+async function issue(d) {
+  $('#title').textContent = '開立電子發票';
+  showSummary(d);
+  const prev = LS(doneKey(d.orderId));
+  if (prev) {
+    $('#invNo').textContent = prev;
+    status('這筆已經開過發票了', 'ok');
+    actions([['補印發票', '', () => reprint({ orderId: d.orderId })]]);
+    return;
+  }
+  status('開立中…');
+  actions([]);
+  let r;
+  try { r = await api('/issue', d) } catch (e) { status(e.message, 'bad'); $('#setBox').open = true; return }
+  if (!r.ok) { status('開立失敗：' + (r.msg || ''), 'bad'); actions([['重試', 'pri', () => issue(d)]]); return }
+  SET(doneKey(d.orderId), r.invoiceNumber);
+  $('#invNo').textContent = r.invoiceNumber;
+  if (!r.print) { status(r.existing ? '這筆之前已開過發票' : '發票已開立（存入載具／捐贈，不需列印）', 'ok'); actions([]); return }
+  status('發票已開立，列印中…', 'ok');
+  const ok = await printXml(b64xml(r.print), '發票已開立並列印 ✓');
+  actions(ok ? [] : [['重新列印', 'pri', () => reprint({ orderId: d.orderId })]]);
+}
+
+async function reprint(ref) {
+  status('補印中…'); actions([]);
+  let r;
+  try { r = await api('/reprint', ref) } catch (e) { status(e.message, 'bad'); return }
+  if (!r.ok || !r.print) { status('補印失敗：' + (r.msg || '沒有列印資料（存載具或 0 元發票不能列印）'), 'bad'); return }
+  const ok = await printXml(b64xml(r.print), '已補印 ✓');
+  actions(ok ? [] : [['再試一次', 'pri', () => reprint(ref)]]);
+}
+
+function voidInv(d) {
+  $('#title').textContent = '作廢電子發票';
+  $('#summary').innerHTML = `<div>訂單 <b>${esc(d.orderId)}</b>${d.total ? '・' + money(d.total) : ''}</div><div class="muted">作廢後這張發票就不能再使用，客人手上的紙本發票請收回。</div>`;
+  status('確認要作廢這張發票嗎？');
+  actions([['確定作廢', 'danger', async () => {
+    status('作廢中…'); actions([]);
+    let r;
+    try { r = await api('/void', { orderId: d.orderId, reason: d.reason || '退貨' }) } catch (e) { status(e.message, 'bad'); return }
+    if (!r.ok) { status('作廢失敗：' + (r.msg || ''), 'bad'); actions([['重試', 'pri', () => voidInv(d)]]); return }
+    $('#invNo').textContent = r.invoiceNumber || '';
+    status('發票已作廢 ✓', 'ok');
+  }]]);
+}
+
+function start() {
+  if (!cfg().url || !cfg().tok) { status('第一次使用：請先在下方填好設定', 'bad'); $('#setBox').open = true; return }
+  if (!job || !job.d) { $('#title').textContent = '電子發票'; status('請從 POS 開啟這個頁面'); $('#hint').textContent = ''; return }
+  if (job.a === 'issue') issue(job.d);
+  else if (job.a === 'reprint') { $('#title').textContent = '補印電子發票'; reprint({ orderId: job.d.orderId }) }
+  else if (job.a === 'void') voidInv(job.d);
+}
+window.addEventListener('hashchange', () => location.reload());
+start();
+}
+</script>
+</body>
+</html>
